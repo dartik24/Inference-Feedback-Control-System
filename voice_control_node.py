@@ -322,115 +322,206 @@ class VoiceControlNode(Node):
 
     # Voice input and processing
     def listen_for_commands(self):
-        with self.microphone as source:
-            self.api_initializer()
-            self.get_logger().info("Calibrating microphone (0.8s)... ")
-            self.recognizer.adjust_for_ambient_noise(source, duration=0.8)
-            self.get_logger().info("Listener Thread Listening... ")
-            self.speak("I am listening")
+        import audioop
+        import base64
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
+        from websockets.sync.client import connect
 
-            ce = 0
+        logger = self.get_logger()
+        url = "wss://api.openai.com/v1/realtime?intent=transcription"
+        headers = {"Authorization": f"Bearer {self.client.api_key}"}
+        calibrated = False
 
-            while True:
+        def draft_plan(text):
+            try:
+                return self.command_interpretation(text, draft_only=True)
+            except Exception as error:
+                logger.warning(f"Voice draft failed: {error}")
+                return None
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            future = None
+            while rclpy.ok():
                 if self.speaking:
-                    self.get_logger().info("Currently speaking.")
-                    time.sleep(0.5)
+                    time.sleep(0.1)
                     continue
-                
+
                 try:
-                    audio = self.recognizer.listen(source, timeout=None, phrase_time_limit=6.0)
-                except sr.WaitTimeoutError:
-                    continue
-                
-                try:
-                    command = self.recognizer.recognize_google(audio).lower().strip()
-                    isRequest = any(trigger in command for trigger in self.triggers)
-                    
-                    if self.splitter is None:
-                        if command and isRequest:
-                            self.get_logger().info(f"Recognized command: {command}")
-                            self.speak("Got it")
-                            self.handle_command(command)
-                        else:
-                            continue
-                    else:
-                        if command:
-                            self.get_logger().info(f"Recognized command: {command}")
-                            self.speak("Got it")
-                            self.handle_command(command)
-                        else:
-                            continue
+                    command = ""
+                    draft = None
+                    with connect(url, additional_headers=headers, open_timeout=10) as socket:
+                        def send(kind, **fields):
+                            socket.send(json.dumps({"type": kind, **fields}))
 
-                except sr.UnknownValueError:
-                    self.get_logger().info("None Recieved")
+                        def receive(timeout):
+                            event = json.loads(socket.recv(timeout=timeout))
+                            if event["type"] == "error":
+                                raise RuntimeError(event["error"]["message"])
+                            return event
 
-                except sr.RequestError as e:
-                    self.get_logger().error(f"Speech recognition error: {e}")
-                    ce += 1
-                    time.sleep(0.5)
+                        send("session.update", session={
+                            "type": "transcription",
+                            "audio": {"input": {
+                                "format": {"type": "audio/pcm", "rate": 24000},
+                                "transcription": {"model": "gpt-live-transcribe"},
+                                "turn_detection": None,
+                            }},
+                        })
+                        deadline = time.monotonic() + 10
+                        while receive(max(0, deadline - time.monotonic()))["type"] != "session.updated":
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError("Realtime session setup timed out")
 
-                time.sleep(0.5)
+                        if not calibrated:
+                            with self.microphone as source:
+                                self.recognizer.adjust_for_ambient_noise(source, duration=0.8)
+                            calibrated = True
+                            self.speak("I am listening")
 
-    # Command processing and handling
-    def handle_command(self, command):
-        subcommands = self.command_interpretation(command)
+                        with self.microphone as source:
+                            frames = source.SAMPLE_RATE // 20  # 50 ms per read.
+                            prefix = deque(maxlen=5)  # Preserve the start of speech.
+                            resampler = None
+                            partial = submitted = ""
+                            elapsed = silence = 0
+                            committed_at = None
+
+                            while rclpy.ok() and not self.speaking:
+                                raw = source.stream.read(frames)
+                                if self.speaking:
+                                    break
+                                if committed_at is None:
+                                    voiced = audioop.rms(raw, 2) > self.recognizer.energy_threshold
+                                    pcm, resampler = audioop.ratecv(raw, 2, 1, source.SAMPLE_RATE, 24000, resampler)
+                                    if voiced or elapsed:
+                                        if not elapsed:
+                                            pcm = b"".join(prefix) + pcm
+                                            prefix.clear()
+                                        elapsed += 1
+                                        silence = 0 if voiced else silence + 1
+                                        send("input_audio_buffer.append", audio=base64.b64encode(pcm).decode("ascii"))
+                                    else:
+                                        prefix.append(pcm)
+
+                                final = None
+                                while True:
+                                    try:
+                                        event = receive(0)
+                                    except TimeoutError:
+                                        break
+                                    kind = event["type"]
+                                    if kind == "conversation.item.input_audio_transcription.delta":
+                                        partial += event["delta"]
+                                    elif kind == "conversation.item.input_audio_transcription.failed":
+                                        raise RuntimeError("Realtime transcription failed")
+                                    elif kind == "conversation.item.input_audio_transcription.completed" and committed_at is not None:
+                                        final = event["transcript"].lower().strip()
+                                        break
+
+                                if final is not None:
+                                    if final and (self.splitter is not None or any(t in final for t in self.triggers)):
+                                        command = final
+                                        if final == submitted and future is not None and future.done():
+                                            draft = future.result()
+                                        break
+                                    # Background speech can finish without closing the connection.
+                                    partial = submitted = ""
+                                    elapsed = silence = 0
+                                    committed_at = None
+                                    continue
+
+                                if committed_at is not None:
+                                    if time.monotonic() - committed_at >= 8:
+                                        raise TimeoutError("Final transcript timed out")
+                                    continue
+
+                                text = partial.lower().strip()
+                                if (
+                                    self.splitter is None and len(text.split()) >= 2 and text != submitted
+                                    and any(t in text for t in self.triggers)
+                                    and (future is None or future.done())
+                                ):
+                                    submitted = text
+                                    future = worker.submit(draft_plan, text)
+
+                                words = text.rstrip(".,!?").split()
+                                incomplete = not words or words[-1] in {"and", "or", "then", "the", "to", "in", "at"}
+                                if silence >= (30 if incomplete else 16) or elapsed >= 600:
+                                    send("input_audio_buffer.commit")
+                                    committed_at = time.monotonic()
+
+                    # Close the microphone before speaking so playback cannot become a command.
+                    if command and rclpy.ok() and not self.speaking:
+                        logger.info(f"Recognized command: {command}")
+                        self.handle_command(command, draft)
+                except Exception as error:
+                    logger.error(f"Realtime voice input failed: {error}")
+                    time.sleep(1)
+
+    def handle_command(self, command, draft=None):
+        subcommands = self.command_interpretation(command, draft)
         if subcommands:
             for subcommand in subcommands:
-                targets = [x.strip() for x in subcommand.split(",")]
-                task_type, task_dest, task_id = targets
-
-                if len(targets) > 3:
-                    self.speak("I dint fully understand, could you say that again?") 
-
+                task_type, task_dest, _task_id = (part.strip() for part in subcommand.split(","))
                 self.add_task_to_queue((task_type, task_dest))
 
-    # Voice command interpretation
-    # Edit 1: after initial interpretation now sets a flag through the splitter variable and if ran with flag set will enter confirmation mode. Confirmation mode will instead request a response and distinguish between it being a confirmation clarification or rejection. 
-    # Edit 2: modified the strucuture to now update and sync action list immediatly after intial proposed commands are generated. If modified or rejected proposed action list is regenerated or deleted accordingly. 
-    def command_interpretation(self, command):
-        if self.splitter == None:
-            # self.speak("Give me a moment to think")
-            self.comm = command
-            completion = self.client.chat.completions.create(
-                model=self.config["openai"]["model"],
-                messages=[
-                    {"role": "system",
-                    "content": self.prompt},
-                    {
-                        "role": "user",
-                        "content": command
-                    }
-                ],
-                temperature=0,
-                max_tokens=100,
-            )
-            print(completion.choices[0].message.content)
+    def command_interpretation(self, command, draft=None, *, draft_only=False):
+        if draft_only or self.splitter is None:
+            if draft is None:
+                options = dict(
+                    model=self.config["openai"]["model"],
+                    messages=[
+                        {"role": "system", "content": self.prompt},
+                        {"role": "user", "content": command},
+                    ],
+                    temperature=0,
+                    max_tokens=100,
+                )
+                if draft_only:
+                    response = ""
+                    last_display = float("-inf")
+                    client = self.client.with_options(timeout=5, max_retries=0)
+                    with client.chat.completions.create(**options, stream=True) as chunks:
+                        for chunk in chunks:
+                            if chunk.choices and chunk.choices[0].delta.content:
+                                response += chunk.choices[0].delta.content
+                                now = time.monotonic()
+                                if now - last_display >= 0.2:
+                                    self.get_logger().info(f"Current draft for {command!r}: {response!r}")
+                                    last_display = now
+                    self.get_logger().info(f"Draft for {command!r}: {response!r}")
+                    return response or None
+
+                completion = self.client.chat.completions.create(**options)
+                draft = completion.choices[0].message.content
+
+            lines = (draft or "").splitlines()
+            subcommands = lines[0].split(" then ") if lines and lines[0].strip() else []
+            proposed = []
             try:
-                self.splitter = completion.choices[0].message.content.splitlines()
-                if self.splitter[1]:
-                    self.speak(self.splitter[1])
-                else:
-                    self.speak("Please confirm that that is what you want me to do.")
-                if self.splitter[0]:
-                    tg = 0
-                    self.splitter[0] = self.splitter[0].split(" then ")
-                    while self.addactcount != 0:
-                        self.actions.pop()
-                        self.addactcount = self.addactcount - 1
-                        self.actionnum = self.actionnum - 1
-                    for subcommand in self.splitter[0]:
-                        targets = subcommand.split(",")
-                        if len(targets) > 3:
-                            self.speak("I dont think I got that, could you say that again?") 
-                        self.add_action((targets[0], targets[1], self.gid + int(targets[2])))
-                        self.actionnum = self.actionnum + 1
-                        self.addactcount = self.addactcount + 1
-                        tg = int(targets[2])
-                    self.gid = self.gid + tg
-                    print(self.gid)
+                if not subcommands:
+                    raise ValueError("Empty plan")
+                for subcommand in subcommands:
+                    task_type, task_dest, task_id = (part.strip() for part in subcommand.split(","))
+                    proposed.append((task_type, task_dest, int(task_id)))
+            except ValueError:
+                self.speak("I don't think I got that. Could you say that again?")
                 return None
-            except:
-                return self.command_interpretation(self.comm)
+
+            self.comm = command
+            self.splitter = [subcommands, *lines[1:]]
+            self.speak(lines[1] if len(lines) > 1 and lines[1] else "Please confirm that that is what you want me to do.")
+            while self.addactcount:
+                self.actions.pop()
+                self.addactcount -= 1
+                self.actionnum -= 1
+            for task_type, task_dest, task_id in proposed:
+                self.add_action((task_type, task_dest, self.gid + task_id))
+                self.actionnum += 1
+                self.addactcount += 1
+            self.gid += proposed[-1][2]
+            return None
 
         else:
             completion = self.client.chat.completions.create(
@@ -456,8 +547,13 @@ class VoiceControlNode(Node):
                 return ret
             elif completion.choices[0].message.content == "Clarification" or completion.choices[0].message.content == "clarification":
                 full_command = self.comm + " " + command
+                previous_plan = self.splitter
                 self.splitter = None
-                return self.command_interpretation(full_command)
+                try:
+                    return self.command_interpretation(full_command)
+                finally:
+                    if self.splitter is None:
+                        self.splitter = previous_plan
             else:
                 while self.addactcount != 0:
                     self.actions.pop()
