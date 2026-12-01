@@ -895,3 +895,150 @@ def main(args=None):
 
 if __name__ == '__main__':
     main()
+
+    # Personalization part of the script, removed for now.
+    # def extract_voice_metrics(self, audio, transcript):
+    #     samples = np.frombuffer(audio.get_raw_data(), dtype=np.int16).astype(np.float32)
+    #     sample_rate = audio.sample_rate
+    #     duration = len(samples) / sample_rate if sample_rate else 0.0
+    #     if samples.size == 0 or duration == 0:
+    #         return {"duration_seconds": 0.0, "words_per_minute": 0.0}
+
+    #     normalized = samples / 32768.0
+    #     frame_size = max(1, int(sample_rate * 0.02))
+    #     usable = normalized[:len(normalized) - (len(normalized) % frame_size)]
+    #     frames = usable.reshape(-1, frame_size) if usable.size else normalized.reshape(1, -1)
+    #     frame_energy = np.sqrt(np.mean(frames * frames, axis=1))
+    #     silence_threshold = max(0.01, float(np.max(frame_energy)) * 0.1)
+    #     voiced = normalized[np.abs(normalized) >= silence_threshold]
+    #     crossings = np.count_nonzero(np.diff(np.signbit(voiced))) if voiced.size > 1 else 0
+    #     estimated_pitch = crossings * sample_rate / (2 * voiced.size) if voiced.size else 0.0
+
+    #     return {
+    #         "duration_seconds": round(duration, 3),
+    #         "words_per_minute": round(len(transcript.split()) * 60 / duration, 2),
+    #         "rms_energy": round(float(np.sqrt(np.mean(normalized * normalized))), 5),
+    #         "peak_energy": round(float(np.max(np.abs(normalized))), 5),
+    #         "silence_ratio": round(float(np.mean(frame_energy < silence_threshold)), 3),
+    #         "energy_variation": round(float(np.std(frame_energy)), 5),
+    #         "estimated_pitch_hz": round(float(estimated_pitch), 2),
+    #     }
+
+    # def analyze_voice_cues(self, wav_data, transcript, metrics):
+    #     encoded_audio = base64.b64encode(wav_data).decode("ascii")
+    #     response = self.client.chat.completions.create(
+    #         model="gpt-audio-1.5",
+    #         messages=[{
+    #             "role": "user",
+    #             "content": [
+    #                 {
+    #                     "type": "text",
+    #                     "text": (
+    #                         "Estimate conversational cues in this command. Do not diagnose emotion. "
+    #                         "Return only JSON with numeric values from 0 to 1 for frustration_cues, "
+    #                         "discomfort_cues, urgency, and confidence. Transcript: "
+    #                         f"{transcript!r}. Audio metrics: {json.dumps(metrics)}"
+    #                     ),
+    #                 },
+    #                 {"type": "input_audio", "input_audio": {"data": encoded_audio, "format": "wav"}},
+    #             ],
+    #         }],
+    #         modalities=["text"],
+    #         temperature=0,
+    #         max_tokens=100,
+    #     )
+    #     content = response.choices[0].message.content.strip()
+    #     if content.startswith("```"):
+    #         content = content.split("\n", 1)[1].rsplit("```", 1)[0]
+    #     cues = json.loads(content)
+    #     names = ("frustration_cues", "discomfort_cues", "urgency", "confidence")
+    #     return {name: round(min(1.0, max(0.0, float(cues[name]))), 3) for name in names}
+
+    # def track_voice_command(self, audio, transcript):
+    #     try:
+    #         metrics = self.extract_voice_metrics(audio, transcript)
+    #         cues = self.analyze_voice_cues(audio.get_wav_data(), transcript, metrics)
+    #         with self.voice_metrics_lock:
+    #             repeated = self.last_voice_transcript == transcript
+    #             baseline = self.voice_history[-9:] + [metrics]
+    #             self.voice_history.append(metrics)
+    #             self.voice_history = self.voice_history[-20:]
+    #             self.last_voice_transcript = transcript
+    #             record = {
+    #                 "timestamp": datetime.now().astimezone().isoformat(),
+    #                 "transcript": transcript,
+    #                 **metrics,
+    #                 "repeated_request": repeated,
+    #                 "baseline_words_per_minute": round(float(np.mean([
+    #                     item["words_per_minute"] for item in baseline
+    #                 ])), 2),
+    #                 "model_signals": cues,
+    #             }
+    #             with self.voice_metrics_path.open("a", encoding="utf-8") as log:
+    #                 log.write(json.dumps(record) + "\n")
+    #         self.get_logger().info(f"Voice metrics: {json.dumps(record)}")
+    #     except Exception as e:
+    #         self.get_logger().error(f"Voice tracking error: {e}")
+
+    # Voice input and processing
+    # def listen_for_commands(self):
+    #     with self.microphone as source:
+    #         self.api_initializer()
+    #         self.get_logger().info("Calibrating microphone (0.8s)... ")
+    #         self.recognizer.adjust_for_ambient_noise(source, duration=0.8)
+    #         self.get_logger().info("Listener Thread Listening... ")
+    #         self.speak("I am listening")
+
+    #         ce = 0
+
+    #         while True:
+    #             if self.speaking:
+    #                 self.get_logger().info("Currently speaking.")
+    #                 time.sleep(0.5)
+    #                 continue
+                
+    #             try:
+    #                 audio = self.recognizer.listen(source, timeout=None, phrase_time_limit=6.0)
+    #             except sr.WaitTimeoutError:
+    #                 continue
+                
+    #             try:
+    #                 command = self.transcribe_audio(audio)
+    #                 # threading.Thread(
+    #                 #     target=self.track_voice_command,
+    #                 #     args=(audio, command),
+    #                 #     daemon=True,
+    #                 # ).start()
+    #                 isRequest = any(trigger in command for trigger in self.triggers)
+                    
+    #                 if self.splitter is None:
+    #                     if command and isRequest:
+    #                         self.get_logger().info(f"Recognized command: {command}")
+    #                         self.speak("Got it")
+    #                         self.handle_command(command)
+    #                     else:
+    #                         continue
+    #                 else:
+    #                     if command:
+    #                         self.get_logger().info(f"Recognized command: {command}")
+    #                         self.speak("Got it")
+    #                         self.handle_command(command)
+    #                     else:
+    #                         continue
+
+    #             except sr.UnknownValueError:
+    #                 self.get_logger().info("None Recieved")
+
+    #             except sr.RequestError as e:
+    #                 self.get_logger().error(f"Speech recognition error: {e}")
+    #                 ce += 1
+    #                 time.sleep(0.5)
+
+    #             except Exception as e:
+    #                 self.get_logger().error(f"OpenAI transcription error: {e}")
+    #                 ce += 1
+    #                 time.sleep(0.5)
+
+    #             time.sleep(0.5)
+
+    
